@@ -1,0 +1,12 @@
+services:
+  workspace:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - records:/app/state
+volumes:
+  records:

@@ -1,0 +1,13 @@
+.env
+.env.local
+node_modules/
+dist/
+.venv/
+state/
+*.sqlite3*
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pyc
+.DS_Store
+.git/
