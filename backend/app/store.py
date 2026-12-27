@@ -67,6 +67,17 @@ def connect(path, write=True):
 
 def initialize(db):
     db.executescript("""
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS mailbox(
+        account TEXT PRIMARY KEY, validity TEXT NOT NULL, last_uid INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS requests(
+        id INTEGER PRIMARY KEY, invoice TEXT REFERENCES invoices(invoice_no), body TEXT,
+        kind TEXT, resolved INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS settlements(
+        id INTEGER PRIMARY KEY, invoice TEXT REFERENCES invoices(invoice_no), at REAL,
+        cash INTEGER CHECK(cash>=0), deduction INTEGER CHECK(deduction>=0),
+        claim TEXT, note TEXT);
+    CREATE INDEX IF NOT EXISTS settlements_invoice ON settlements(invoice);
     CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY, base REAL, updated REAL, running INTEGER);
     CREATE TABLE IF NOT EXISTS invoices(
       invoice_no TEXT PRIMARY KEY, customer TEXT, contact_name TEXT, contact_email TEXT,
@@ -86,6 +97,12 @@ def initialize(db):
       links TEXT, issue TEXT);
     CREATE TABLE IF NOT EXISTS blocked(address TEXT PRIMARY KEY);
     """)
+    db.execute("begin immediate")
+    # Prior versions only allowed full settlement.
+    db.execute("""insert into settlements(invoice,at,cash,deduction,note)
+        select invoice_no,changed,amount_inr*100,0,'Migrated full settlement'
+        from invoices where status='paid' and not exists
+        (select 1 from settlements where invoice=invoice_no)""")
     db.execute("insert or ignore into clock values (1,?,?,0)", (DEMO_START, time.time()))
 
 

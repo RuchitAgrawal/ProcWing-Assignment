@@ -3,14 +3,12 @@ import os
 import re
 import smtplib
 import time
-from datetime import datetime, timedelta
 from email.utils import make_msgid
 
-from . import mail
+from . import accounts, mail, matching
 from .replies import classify, clean
 from .store import (
     DAY,
-    IST,
     change,
     connect,
     event,
@@ -42,12 +40,14 @@ CLOSED = {"paid", "closed"}
 
 
 class Engine:
-    def __init__(self, path, live=False, mapping=None, speed=60, grace=1):
+    def __init__(self, path, live=False, mapping=None, speed=60, grace=1, accelerated=False):
         self.path = path
         self.live = live
         self.mapping = mapping or {}
         self.speed = speed
         self.unit = speed if live else DAY
+        self.promise_unit = self.unit if accelerated else DAY
+        self.accelerated = accelerated
         self.grace = grace
         self.steps = playbook()
         self.error = None
@@ -57,6 +57,16 @@ class Engine:
         with connect(path) as db:
             initialize(db)
             load(db)
+            for row in db.execute("select * from invoices where facts is not null").fetchall():
+                facts = json.loads(row["facts"])
+                if any("due" not in part for part in facts.get("schedule", [])):
+                    accounts.plan(facts, row["changed"], self.promise_unit)
+                    if facts.get("intent") == "paid":
+                        facts["balance_promise"] = True
+                    db.execute(
+                        "update invoices set facts=? where invoice_no=?",
+                        (json.dumps(facts), row["invoice_no"]),
+                    )
             for out in db.execute("select * from outgoing where state='sending'").fetchall():
                 db.execute(
                     "update outgoing set state='uncertain' where message_id=?", (out["message_id"],)
@@ -113,14 +123,29 @@ class Engine:
             due=ts,
         )
 
-    def decide(self, db, row, ts, action, note):
+    def decide(self, db, row, ts, action, note, payment=None, deduction=0):
         status = row["status"]
+        confirming = action == "confirm" and status == "verification"
+        recording = action == "record" and status in (
+            "promised",
+            "missed",
+            "partially_paid",
+            "unclear",
+        )
+        if confirming or recording:
+            step = row["step"]
+            wait = (
+                self.steps[step]["day"] - self.steps[step - 1]["day"]
+                if 0 < step < len(self.steps)
+                else self.grace
+            )
+            return accounts.settle(db, row, ts, note, payment, deduction, self.unit, wait)
         if action not in ACTIONS.get(status, []):
             raise ValueError("This action is no longer available.")
         if action == "close" and not note and status != "dispute":
             raise ValueError("Add a closing note.")
-        if action in ("confirm", "close"):
-            title = "Payment confirmed" if action == "confirm" else "Invoice closed"
+        if action == "close":
+            title = "Invoice closed"
             change(
                 db,
                 row,
@@ -128,10 +153,16 @@ class Engine:
                 title,
                 note or title,
                 "Operator",
-                status="paid" if action == "confirm" else "closed",
+                status="closed",
                 due=None,
             )
             return
+        retained = None
+        if action == "reject":
+            facts = json.loads(row["facts"] or "{}")
+            if accounts.next_part(facts):
+                facts["rejected"] = True
+                retained = json.dumps(facts)
         self.validate(db, row)
         titles = {
             "reject": "Payment not received",
@@ -165,62 +196,46 @@ class Engine:
             titles[action],
             note or "Continue the follow-up sequence.",
             "Operator",
-            status="chasing",
+            status="partially_paid"
+            if accounts.totals(db, row)[2] < row["amount_inr"] * 100
+            else "chasing",
             due=ts + self.unit * wait,
             step=step,
             cycle=cycle,
             replied=0,
             failures=0,
-            reply=None,
-            facts=None,
+            reply=row["reply"] if retained else None,
+            facts=retained,
         )
 
     def match(self, db, sender, subject, body, refs):
-        thread = None
-        for ref in reversed(refs):
-            found = db.execute("select * from outgoing where message_id=?", (ref,)).fetchone()
-            if found:
-                thread = found["invoice"]
-                if sender != found["recipient"]:
-                    return [], "Sender differs from the original recipient"
-                break
-        ids = set(re.findall(r"\bINV-\d+\b", body.upper()))
-        subject_ids = set(re.findall(r"\bINV-\d+\b", subject.upper()))
-        if thread and ((ids and thread not in ids) or (subject_ids and thread not in subject_ids)):
-            return [], "Invoice and thread references disagree"
-        if not ids:
-            ids = subject_ids or ({thread} if thread else set())
-        eligible = {
-            r["invoice_no"]: r["customer"]
-            for r in db.execute("select * from invoices where cycle>0")
-            if self.recipient(r) == sender
-        }
-        if not ids and len(eligible) == 1 and body:
-            ids = set(eligible)
-        if ids and subject_ids and not subject_ids.issubset(ids):
-            return [], "Subject and reply reference different invoices"
-        if not ids or not ids <= eligible.keys() or len({eligible[n] for n in ids}) != 1:
-            return [], "Check customer and invoice references"
-        if re.search(r"\ball three\b", body, re.I) and len(ids) == 1:
-            group = {
-                n
-                for n, c in eligible.items()
-                if c == eligible[next(iter(ids))] and get(db, n)["status"] not in CLOSED
-            }
-            if len(group) != 3:
-                return [], "Cannot identify all three invoices"
-            ids = group
-        return sorted(ids), None
+        return matching.match(db, self.recipient, sender, subject, body, refs)
 
-    def receive(self, db, mid, sender, subject, body, refs, received, manual=None):
+    def receive(
+        self,
+        db,
+        mid,
+        sender,
+        subject,
+        body,
+        refs,
+        received,
+        manual=None,
+        predictions=None,
+        verified=False,
+    ):
         body = clean(body)
         if not manual:
             if db.execute("select 1 from incoming where message_id=?", (mid,)).fetchone():
                 return
             ids, issue = self.match(db, sender, subject, body, refs)
-            if not body:
+            if not body and issue != "Unverified sender":
                 ids, issue = [], "No readable reply"
-            if not ids and re.search(r"\bunsubscribe\b|stop emailing", body, re.I):
+            if (
+                not ids
+                and issue != "Unverified sender"
+                and re.search(r"\bunsubscribe\b|stop emailing", body, re.I)
+            ):
                 ids = [
                     r["invoice_no"]
                     for r in db.execute("select * from invoices")
@@ -228,6 +243,14 @@ class Engine:
                 ]
                 if ids:
                     issue = None
+            if issue == "Unverified sender":
+                for ref in reversed(refs):
+                    candidate = db.execute(
+                        "select invoice from outgoing where message_id=?", (ref,)
+                    ).fetchone()
+                    if candidate:
+                        ids = [candidate[0]]
+                        break
             db.execute(
                 "insert into incoming values(?,?,?,?,?,?,?)",
                 (mid, sender, subject, body, received, ",".join(ids), issue),
@@ -237,7 +260,9 @@ class Engine:
                 return
         else:
             ids = [manual]
-            if not get(db, manual)["cycle"] or self.recipient(get(db, manual)) != sender:
+            if not get(db, manual)["cycle"] or (
+                self.recipient(get(db, manual)) != sender and not verified
+            ):
                 raise ValueError("Sender does not match this invoice")
             db.execute("update incoming set links=?,issue=null where message_id=?", (manual, mid))
             event(
@@ -253,11 +278,25 @@ class Engine:
             facts = classify(
                 body,
                 local(received).date(),
-                row["amount_inr"],
+                accounts.inr(accounts.totals(db, row)[2]),
                 shared=len(ids) > 1,
-                model=self.live,
+                prediction=predictions.get(no, predictions["default"]) if predictions else None,
             )
             kind = facts["intent"]
+            if kind == "promise" and not facts["schedule"][0]["date"] and len(ids) == 1:
+                linked = matching.related_promise(db, row, body, received)
+                if linked:
+                    facts["schedule"][0]["date"], facts["related"] = linked
+            accounts.plan(facts, received, self.promise_unit)
+            if kind == "paid":
+                facts["claim"] = mid
+                if facts["schedule"]:
+                    facts["balance_promise"] = True
+                elif row["facts"]:
+                    previous = json.loads(row["facts"] or "{}")
+                    facts["schedule"] = previous.get("schedule", [])
+                    if previous.get("balance_promise"):
+                        facts["balance_promise"] = True
             title = {
                 "paid": "Payment reported",
                 "dispute": "Invoice disputed",
@@ -265,10 +304,10 @@ class Engine:
                 "other": "Reply received",
                 "opt_out": "Contact stopped",
             }[kind]
-            if kind == "opt_out":
+            if kind == "opt_out" and not verified:
                 db.execute("insert or ignore into blocked values (?)", (sender,))
                 for other in db.execute(
-                    "select * from invoices where status in ('chasing','ready','promised')"
+                    "select * from invoices where status in ('chasing','partially_paid','ready','promised')"
                 ).fetchall():
                     if other["invoice_no"] not in ids and self.recipient(other) == sender:
                         change(
@@ -292,6 +331,12 @@ class Engine:
                     body,
                 )
                 continue
+            if facts["request"]:
+                db.execute(
+                    "insert into requests(invoice,kind,body) values (?,?,?)",
+                    (no, facts["request"], body),
+                )
+                title = facts["request"]
             status = row["status"]
             due = row["due"]
             reason = "Reply logged. Current workflow continues."
@@ -318,24 +363,12 @@ class Engine:
                     status = "opt_out"
                     reason = "Recipient requested no further email."
                 else:
-                    first = facts["schedule"][0]
-                    if (
-                        not first["date"]
-                        or not first["amount"]
-                        or first["amount"] > row["amount_inr"]
-                        or (len(ids) > 1 and facts["amounts"])
-                    ):
-                        status = "unclear"
-                        reason = "The promise needs a clear date and amount."
-                    else:
-                        status = "promised"
-                        due = (
-                            datetime.fromisoformat(first["date"]).replace(tzinfo=IST)
-                            + timedelta(days=1)
-                        ).timestamp()
-                        reason = f"Payment promised by {first['date']}."
+                    decision = accounts.promise_state(facts, accounts.totals(db, row)[2])
+                    status, due, reason = decision["status"], decision["due"], decision["reason"]
+                    if facts.get("related"):
+                        reason += " Same date as " + facts["related"] + "."
                 update["reply"] = body
-            if kind == "other" and status in ("chasing", "exhausted"):
+            if kind == "other" and status in ("chasing", "partially_paid", "exhausted"):
                 update["reply"] = body
             if kind == "promise" and row["status"] in ("verification", "dispute"):
                 event(
@@ -363,7 +396,11 @@ class Engine:
     def prepare(self, db, row, now):
         no = row["invoice_no"]
         step = row["step"]
-        if row["status"] == "promised":
+        prior = json.loads(row["facts"] or "{}")
+        commitment = accounts.next_part(prior)
+        if row["status"] == "promised" or (
+            commitment and commitment.get("due") and commitment["due"] <= now
+        ):
             change(
                 db,
                 row,
@@ -375,6 +412,17 @@ class Engine:
             )
             return
         if step == len(self.steps):
+            if commitment and commitment.get("due"):
+                change(
+                    db,
+                    row,
+                    now,
+                    "Sequence complete",
+                    "Remaining promise still pending.",
+                    status="promised",
+                    due=commitment["due"],
+                )
+                return
             if row["replied"]:
                 change(
                     db,
@@ -404,10 +452,12 @@ class Engine:
             change(db, row, now, "Delivery paused", str(err), status="delivery", due=None)
             return
         template = self.steps[step]
+        balance = accounts.totals(db, row)[2]
+        values = dict(row, amount_inr=accounts.inr(balance))
         mid = make_msgid(domain="procwing.local")
         claimed = db.execute(
             """insert into outgoing values(?,?,?,?,?,?,?,'sending')
-          on conflict(invoice,cycle,step) do update set state='sending',recipient=excluded.recipient
+          on conflict(invoice,cycle,step) do update set state='sending',recipient=excluded.recipient,body=excluded.body,subject=excluded.subject
           where outgoing.state='failed'""",
             (
                 mid,
@@ -415,8 +465,8 @@ class Engine:
                 row["cycle"],
                 step,
                 self.recipient(row),
-                template["subject"].format(**row),
-                template["body"].format(**row),
+                template["subject"].format(**values),
+                template["body"].format(**values),
             ),
         )
         if not claimed.rowcount:
@@ -431,6 +481,7 @@ class Engine:
     def delivered(self, db, row, item, now, error=None):
         step = row["step"]
         if error:
+            # A disconnect after SMTP DATA can mean the server already accepted the message.
             safe = isinstance(
                 error,
                 (
@@ -454,7 +505,7 @@ class Engine:
                 "Email failed",
                 reason,
                 failures=row["failures"] + 1,
-                status="chasing" if retry else "delivery",
+                status=row["status"] if retry else "delivery",
                 due=now + 15 * (row["failures"] + 1) if retry else None,
             )
             return
@@ -479,8 +530,18 @@ class Engine:
         while True:
             with connect(self.path) as db:
                 now = self.now(db)
+                # Rejected claims resume chasing, but a separate balance promise can expire first.
+                for candidate in db.execute(
+                    "select * from invoices where status in ('chasing','partially_paid') and facts is not null"
+                ).fetchall():
+                    pending = accounts.next_part(json.loads(candidate["facts"]))
+                    if pending and pending.get("due") and pending["due"] < candidate["due"]:
+                        db.execute(
+                            "update invoices set due=? where invoice_no=?",
+                            (pending["due"], candidate["invoice_no"]),
+                        )
                 due = db.execute(
-                    "select * from invoices where status in ('chasing','promised') and due<=? order by due,invoice_no limit 1",
+                    "select * from invoices where status in ('chasing','partially_paid','promised') and due<=? order by due,invoice_no limit 1",
                     (now,),
                 ).fetchone()
                 if not due:

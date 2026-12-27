@@ -26,7 +26,15 @@ def reset(engine, seed):
     if engine.live:
         raise ValueError("Demo only")
     with connect(engine.path) as db:
-        for table in ("events", "outgoing", "incoming", "blocked", "invoices"):
+        for table in (
+            "requests",
+            "settlements",
+            "events",
+            "outgoing",
+            "incoming",
+            "blocked",
+            "invoices",
+        ):
             db.execute(f"delete from {table}")
         load(db)
         db.execute("update clock set base=?,running=0,updated=?", (DEMO_START, time.time()))
