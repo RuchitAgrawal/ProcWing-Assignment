@@ -84,45 +84,82 @@ def send(item):
         server.close()
 
 
-def fetch(known, since, senders):
+def literal(imap, uid, query):
+    status, parts = imap.uid("fetch", uid, query)
+    if status == "OK":
+        for part in parts:
+            if isinstance(part, tuple):
+                return part
+    raise OSError("Missing IMAP message section")
+
+
+def read_message(imap, uid, key, when, size, headers):
+    if size <= 12_000_000:
+        return parse(literal(imap, uid, "(BODY.PEEK[])")[1], key, when)
+
+    # Request the text part directly so attachment size and order do not matter.
+    def find_text(section, depth):
+        if depth > 5:
+            return None
+        for index in range(1, 17):
+            name = section + str(index)
+            try:
+                _, mime = literal(imap, uid, f"(BODY.PEEK[{name}.MIME])")
+            except (OSError, imaplib.IMAP4.error):
+                return None
+            part = BytesParser(policy=policy.default).parsebytes(mime)
+            if part.get_content_disposition() == "attachment":
+                continue
+            if part.get_content_maintype() == "multipart":
+                result = find_text(name + ".", depth + 1)
+                if result:
+                    return result
+            if part.get_content_type() in ("text/plain", "text/html"):
+                _, body = literal(imap, uid, f"(BODY.PEEK[{name}]<0.65536>)")
+                return mime.rstrip() + b"\r\n\r\n" + body
+        return None
+
+    text = find_text("", 0)
+    if text:
+        return parse(headers.rstrip() + b"\r\n" + text, key, when)
+    return parse(literal(imap, uid, "(BODY.PEEK[]<0.262144>)")[1], key, when)
+
+
+def fetch(since, senders, threads, cursor):
     with imaplib.IMAP4_SSL(
         os.environ["IMAP_HOST"], int(os.getenv("IMAP_PORT", "993")), timeout=12
     ) as imap:
         imap.login(os.getenv("MAIL_LOGIN") or os.environ["MAIL_USER"], os.environ["MAIL_PASSWORD"])
         if imap.select("INBOX", readonly=True)[0] != "OK":
             raise OSError("Cannot select inbox")
+        validity = imap.response("UIDVALIDITY")[1][0].decode()
+        last = cursor["last_uid"] if cursor and cursor["validity"] == validity else 0
         day = datetime.fromtimestamp(since - 86400, timezone.utc).strftime("%d-%b-%Y")
-        status, ids = imap.uid("search", None, "SINCE", day)
+        query = ("UID", f"{last + 1}:*") if last else ("SINCE", day)
+        status, ids = imap.uid("search", None, *query)
         if status != "OK":
             raise OSError("Inbox search failed")
-        for uid in ids[0].split():
-            status, data = imap.uid(
-                "fetch",
+        for uid in sorted(ids[0].split(), key=int):
+            if int(uid) <= last:
+                continue
+            header, raw = literal(
+                imap,
                 uid,
-                "(INTERNALDATE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM)] RFC822.SIZE)",
+                "(INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT IN-REPLY-TO REFERENCES)])",
             )
-            if status != "OK" or not data or not isinstance(data[0], tuple):
-                continue
-            header, raw = data[0]
-            msg = BytesParser(policy=policy.default).parsebytes(raw)
-            sender = parseaddr(str(msg["From"] or ""))[1].lower()
-            if sender not in senders:
-                continue
-            key = "uid:" + uid.decode()
-            if str(msg["Message-ID"] or key) in known:
-                continue
             stamp = re.search(rb'INTERNALDATE "([^"]+)"', header)
             when = (
                 datetime.strptime(stamp[1].decode(), "%d-%b-%Y %H:%M:%S %z").timestamp()
                 if stamp
                 else datetime.now().timestamp()
             )
+            key = f"uid:{validity}:{uid.decode()}"
+            info = parse(raw, key, when)
             size = re.search(rb"RFC822.SIZE (\d+)", header)
-            if when < int(since):
-                continue
-            if size and int(size[1]) > 12_000_000:
-                yield parse(raw, key, when)
-                continue
-            status, data = imap.uid("fetch", uid, "(BODY.PEEK[])")
-            if status == "OK" and data and isinstance(data[0], tuple):
-                yield parse(data[0][1], key, when)
+            message = None
+            if when >= int(since) and (
+                info["sender"] in senders or threads.intersection(info["refs"])
+            ):
+                if info["sender"] != os.environ["MAIL_USER"].lower():
+                    message = read_message(imap, uid, key, when, int(size[1]) if size else 0, raw)
+            yield validity, int(uid), message
