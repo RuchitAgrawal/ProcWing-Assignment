@@ -56,3 +56,27 @@ def test_review_and_history(page):
     expect(page.locator(".event").first).to_contain_text("Payment confirmed")
     page.set_viewport_size({"width": 375, "height": 820})
     assert page.evaluate("document.body.scrollWidth <= innerWidth")
+
+
+def test_financial_review(page):
+    expect = playwright.expect
+    page.locator(".row").filter(has_text="INV-119").click()
+    page.get_by_role("button", name="Confirm payment").click()
+    dialog = page.locator("dialog")
+    expect(dialog.get_by_label("Received (INR)")).to_have_value("40670")
+    expect(dialog.get_by_label("Verified deduction (INR)")).to_have_value("830")
+    dialog.get_by_label("Deduction note").fill("Verified TDS")
+    dialog.get_by_role("button", name="Confirm payment").click()
+    expect(dialog).to_have_count(0)
+    page.goto(page.url.rstrip("/") + "/invoices")
+    expect(page.locator("button.tr").filter(has_text="INV-119")).to_contain_text("Paid")
+    page.locator("button.tr").filter(has_text="INV-143").click()
+    page.get_by_role("button", name="Record payment").click()
+    dialog.get_by_label("Received (INR)").fill("50000")
+    dialog.get_by_role("button", name="Record payment").click()
+    expect(page.locator(".settlement")).to_contain_text("₹36,610")
+    expect(page.locator(".fact").first).to_contain_text("Fulfilled")
+    page.set_viewport_size({"width": 375, "height": 810})
+    assert page.evaluate("document.body.scrollWidth <= innerWidth")
+    page.goto(page.url.replace("/invoices", "/activity"))
+    expect(page.locator(".event").first).to_contain_text("Partial payment verified")

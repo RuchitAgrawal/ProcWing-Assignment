@@ -49,6 +49,7 @@ export const labels = {
   delivery: "Delivery issue",
   opt_out: "Contact stopped",
   ready: "Not started",
+  partially_paid: "Partially paid",
   promised: "Promised",
   chasing: "Chasing",
   paid: "Paid",
@@ -64,12 +65,14 @@ const icons = {
   delivery: CircleAlert,
   opt_out: Lock,
   ready: FileText,
+  partially_paid: CheckCheck,
   promised: CalendarDays,
   chasing: Send,
   paid: CheckCircle2,
   closed: Lock,
 };
 const decisions = {
+  record: "Record payment",
   confirm: "Confirm payment",
   reject: "Not received",
   resolve: "Resolve & resume",
@@ -134,23 +137,23 @@ export function Modal({ title, children, close }) {
   );
 }
 export function Clock({ data, act, busy }) {
-  const [show, set] = useState(false),
-    [confirm, ask] = useState("");
+  const [show, setShow] = useState(false),
+    [confirm, setConfirm] = useState("");
   const close = () => {
-    set(false);
-    ask("");
+    setShow(false);
+    setConfirm("");
   };
   const go = async (kind, params) => {
     if (await act(kind, params)) {
-      ask("");
+      setConfirm("");
       if (["reset", "seed", "start_all"].includes(kind)) close();
     }
   };
   return (
     <>
-      <button className="mode" onClick={() => set(true)}>
+      <button className="mode" onClick={() => setShow(true)}>
         {(data.live || data.error) && <i className={data.error ? "red" : ""} />}
-        {data.live ? "Live mail" : "Demo mode"}
+        {data.accelerated ? "Live test" : data.live ? "Live mail" : "Demo mode"}
         <ChevronDown size={14} />
       </button>
       {show && (
@@ -164,7 +167,10 @@ export function Clock({ data, act, busy }) {
               {data.error ||
                 (data.checked ? "Inbox checked at " + time(data.checked) : "Connecting to inbox…")}
               <br />
-              One playbook day lasts {data.speed} seconds.
+              One playbook day lasts {data.speed} seconds.{" "}
+              {data.accelerated
+                ? "Promises use the same accelerated clock."
+                : "Promise deadlines follow the real calendar."}
             </p>
           ) : confirm ? (
             <>
@@ -178,7 +184,7 @@ export function Clock({ data, act, busy }) {
                 <button className="btn primary" disabled={busy} onClick={() => go(confirm)}>
                   Continue
                 </button>
-                <button className="btn" onClick={() => ask("")}>
+                <button className="btn" onClick={() => setConfirm("")}>
                   Cancel
                 </button>
               </div>
@@ -216,7 +222,7 @@ export function Clock({ data, act, busy }) {
                   ["reset", "Reset to a clean import", TimerReset],
                   ["seed", "Restore sample activity", RefreshCcw],
                 ].map(([k, t, I]) => (
-                  <button key={k} onClick={() => ask(k)}>
+                  <button key={k} onClick={() => setConfirm(k)}>
                     <I />
                     {t}
                     <ChevronRight />
@@ -281,26 +287,40 @@ export function Timeline({ events, full = false, onInvoice, customers }) {
   );
 }
 export function Detail({ row: r, data, act, busy, nav, back, history }) {
-  const [version, snapshot] = useState(r.version);
-  const [dialog, set] = useState(""),
-    [note, write] = useState(""),
-    [error, warn] = useState("");
+  const [payment, setPayment] = useState("");
+  const [deduction, setDeduction] = useState("0");
+  const [version, setVersion] = useState(r.version);
+  const [dialog, setDialog] = useState(""),
+    [note, setNote] = useState(""),
+    [error, setError] = useState("");
+  const settlement = dialog === "record" || dialog === "confirm";
+  const remaining =
+    (Math.round(r.remaining_balance * 100) -
+      Math.round(Number(payment) * 100) -
+      Math.round(Number(deduction) * 100)) /
+    100;
   const events = data.events.filter((e) => e.invoice === id(r));
   const f = r.facts,
     showNotes = dialog === "close",
     needsNote = showNotes && r.status !== "dispute";
   const late = Math.floor((data.now + 19800 - Date.parse(r.due_date) / 1000) / 86400);
   const open = (kind) => {
-    snapshot(r.version);
-    warn("");
-    write("");
-    set(kind);
+    setVersion(r.version);
+    setPayment(String(r.suggested ?? ""));
+    setDeduction(String(r.suggested_deduction ?? 0));
+    setError("");
+    setNote("");
+    setDialog(kind);
   };
   const reply = dialog === "reply";
   const apply = async (e) => {
     e.preventDefault();
-    const ok = await act(dialog, { invoice: id(r), version, note, body: note }, warn);
-    if (ok) set("");
+    const ok = await act(
+      dialog,
+      { invoice: id(r), version, note, body: note, payment, deduction: deduction || "0" },
+      setError,
+    );
+    if (ok) setDialog("");
   };
   const first = r.actions[0];
   const lastReply = events.find((e) => e.body === r.reply);
@@ -366,6 +386,22 @@ export function Detail({ row: r, data, act, busy, nav, back, history }) {
           </div>
         ))}
       </div>
+      {(r.amount_paid > 0 || r.deductions > 0) && (
+        <div className="settlement">
+          <div>
+            <small>Received</small>
+            <strong>{money(r.amount_paid)}</strong>
+          </div>
+          <div>
+            <small>Deductions</small>
+            <strong>{money(r.deductions)}</strong>
+          </div>
+          <div>
+            <small>Outstanding</small>
+            <strong>{money(r.remaining_balance)}</strong>
+          </div>
+        </div>
+      )}
       {r.reply ? (
         <div className="quote">
           <div className="spread">
@@ -395,11 +431,17 @@ export function Detail({ row: r, data, act, busy, nav, back, history }) {
         <div className="fact" key={i}>
           Promise {i + 1} · {p.date ? date(p.date) : "Date unclear"} · {money(p.amount)}
           {p.inferred && p.amount ? " (inferred)" : ""}
+          {p.remaining === 0
+            ? " · Fulfilled"
+            : p.remaining != null && p.remaining !== p.amount
+              ? " · " + money(p.remaining) + " left"
+              : ""}
+          {f.related && " · Linked to " + f.related}
         </div>
       ))}
       {f?.intent === "paid" && f.amounts.length > 0 && (
         <div className="fact">
-          Reported {money(f.amounts[0])}
+          {f.rejected ? "Unverified claim" : "Reported"} {money(f.amounts[0])}
           {f.shared ? " across multiple invoices" : ""}
         </div>
       )}
@@ -408,6 +450,12 @@ export function Detail({ row: r, data, act, busy, nav, back, history }) {
           {r.status === "promised" ? "Check promise" : data.steps[r.step] || "Check for reply"} ·{" "}
           {date(r.due)} at {time(r.due)} IST
         </p>
+      )}
+      {["promised", "missed", "unclear", "partially_paid"].includes(r.status) && (
+        <button className="btn record" disabled={busy} onClick={() => open("record")}>
+          <CheckCircle2 />
+          Record payment
+        </button>
       )}
       {first && (
         <div className="decision">
@@ -469,16 +517,61 @@ export function Detail({ row: r, data, act, busy, nav, back, history }) {
         )}
       </div>
       {dialog && (
-        <Modal title={reply ? "Simulate reply" : decisions[dialog]} close={() => set("")}>
+        <Modal title={reply ? "Simulate reply" : decisions[dialog]} close={() => setDialog("")}>
           <form onSubmit={apply}>
             <p>
               {r.customer} · {id(r)} · {money(r.amount_inr)}
             </p>
-            {dialog === "confirm" && (
-              <p>
-                Confirm that the entire invoice has been settled, including any deductions.
-                Follow-up will stop.
-              </p>
+            {settlement && (
+              <>
+                <p>
+                  Enter only the amount verified for this invoice. Outstanding balance{" "}
+                  {money(r.remaining_balance)}.
+                </p>
+                <div className="fields">
+                  <label>
+                    Received (INR)
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      max={r.remaining_balance}
+                      required
+                      value={payment}
+                      onChange={(e) => setPayment(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    Verified deduction (INR)
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      max={r.remaining_balance}
+                      value={deduction}
+                      onChange={(e) => setDeduction(e.target.value)}
+                    />
+                  </label>
+                </div>
+                {Number(deduction) > 0 && (
+                  <label>
+                    Deduction note
+                    <textarea
+                      required
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                      placeholder="Record the basis for this deduction"
+                    />
+                  </label>
+                )}
+                <div className="quote">
+                  {remaining < 0
+                    ? "Amount exceeds balance"
+                    : remaining === 0
+                      ? "This settles the invoice."
+                      : "Remaining balance " + money(remaining)}
+                </div>
+              </>
             )}
             {dialog === "start" && (
               <p>
@@ -487,7 +580,11 @@ export function Detail({ row: r, data, act, busy, nav, back, history }) {
               </p>
             )}
             {["reject", "resolve", "resume"].includes(dialog) && (
-              <p>Chasing will resume at the next step, or restart if the sequence ended.</p>
+              <p>
+                {dialog === "reject" && f?.schedule?.length
+                  ? "Follow-up will resume. The remaining promise will still be tracked."
+                  : "Chasing will resume at the next step, or restart if the sequence ended."}
+              </p>
             )}
             {dialog === "retry" && (
               <p>Check your sent mail first. Retrying could deliver a duplicate.</p>
@@ -505,7 +602,7 @@ export function Detail({ row: r, data, act, busy, nav, back, history }) {
                   rows="4"
                   maxLength={6000}
                   required={reply || needsNote}
-                  onChange={(e) => write(e.target.value)}
+                  onChange={(e) => setNote(e.target.value)}
                 />
               </label>
             )}
@@ -516,12 +613,18 @@ export function Detail({ row: r, data, act, busy, nav, back, history }) {
             <div className="actions">
               <button
                 className="btn primary"
-                disabled={busy || version !== r.version || ((needsNote || reply) && !note.trim())}
+                disabled={
+                  busy ||
+                  (settlement &&
+                    (payment === "" || remaining < 0 || remaining >= r.remaining_balance)) ||
+                  version !== r.version ||
+                  ((needsNote || reply) && !note.trim())
+                }
               >
                 {busy ? <LoaderCircle /> : null}
                 {reply ? "Submit reply" : decisions[dialog]}
               </button>
-              <button className="btn" type="button" onClick={() => set("")}>
+              <button className="btn" type="button" onClick={() => setDialog("")}>
                 Cancel
               </button>
             </div>

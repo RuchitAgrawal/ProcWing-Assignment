@@ -915,3 +915,56 @@ textarea {
     font-size: 13px;
   }
 }
+.settlement,
+.fields {
+  display: flex;
+  gap: 16px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.settlement {
+  margin: 0 0 18px;
+  padding: 16px;
+  background: var(--soft);
+  border-radius: 10px;
+}
+.settlement strong,
+.balance {
+  display: block;
+}
+.fields label {
+  flex: 1;
+  min-width: 145px;
+  display: block;
+  margin-top: 0;
+}
+.fields input {
+  margin-top: 6px;
+  display: block;
+  width: 100%;
+  height: 40px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0 10px;
+}
+.record {
+  margin: 10px 0;
+}
+.badge.partially_paid {
+  color: var(--teal);
+  background: var(--soft);
+}
+.request {
+  padding: 20px;
+  margin-bottom: 16px;
+}
+.request p {
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+.request .spread {
+  flex-wrap: wrap;
+}
+.request button {
+  white-space: nowrap;
+}

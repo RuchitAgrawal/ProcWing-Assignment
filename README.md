@@ -12,10 +12,11 @@ docker compose up --build
 
 Open [localhost:3000](http://localhost:3000). The demo starts with sample activity and a paused clock. It stores outgoing messages locally and requires no credentials.
 
-1. In **Needs attention**, open Patel Packaging and review the payment claim. Choose **Not received** and check **View activity** for the decision.
+1. In **Needs attention**, open Patel Packaging and review the payment claim. Choose **Not received**, then search for INV-104 in **Activity**.
 2. In **All invoices**, open INV-105 and select **Start follow-up**. Use **Simulate reply** to enter “We will pay tomorrow.”
 3. In **Demo mode**, advance three days. The missed promise now appears in the review queue.
 4. To test silence, reset to a clean import, start an invoice and advance seven days, then one more. Check the three sent messages in **Activity**.
+5. Restore sample activity and open INV-143 in **All invoices**. Record ₹50,000. The next commitment is ₹36,610 on 10 January. For a TDS example, open INV-119 and check the proposed deduction against the payment claim.
 
 The demo menu also lets you run the clock, start all remaining invoices or restore the original sample activity. Resetting replaces only demo data.
 
@@ -39,7 +40,7 @@ For frontend development, keep the backend running and run `npm --prefix fronten
 Use a dedicated sender account that supports authenticated SMTP and IMAP over TLS. Copy `.env.example` to `.env` and set these values, replacing the sample addresses with inboxes you control.
 
 ```dotenv
-MODE=live
+MODE=live_test
 MAIL_USER=sender@your-domain.test
 MAIL_PASSWORD=your-app-password
 SMTP_HOST=smtp.gmail.com
@@ -55,7 +56,15 @@ Use your provider's hosts and an app password where required. Set `MAIL_LOGIN` o
 
 Map each CSV email to a distinct test address. The example mapping enables INV-101 and INV-102. Restart the app, open **All invoices** and start an overdue invoice. Reply from the mapped address in the original email thread. The worker checks the inbox before sending and pauses if it cannot read mail. Allow about ten seconds for polling.
 
-Live mode uses a separate SQLite file and the real calendar. Only invoices past their due date can start. A blank `DAY_SECONDS` means 86,400 seconds in live mode and 60 seconds in the demo. At 60 seconds per day the emails go out around minutes 0, 3 and 7. The default response window ends around minute 8. Live payment promises follow calendar dates in Asia/Kolkata.
+Each mode has a separate SQLite database. Only overdue invoices can start.
+
+| MODE | Delivery | Default seconds per day | Promise checks |
+|---|---|---:|---|
+| `demo` | Local | 60 | Follow the simulated clock |
+| `live_test` | SMTP | 60 | Scale the time from receipt to the end of the promised day |
+| `live` | SMTP | 86,400 | Use real dates in Asia/Kolkata |
+
+At 60 seconds per day, reminders are due at minutes 0, 3 and 7. The default response window ends at minute 8. In `live_test`, “tomorrow” expires in 60 to 120 seconds depending on the time of receipt. Leave `DAY_SECONDS` blank for normal timing in `live`. Restart after changing settings. Existing deadlines keep their recorded times.
 
 ## How it works
 
@@ -65,9 +74,11 @@ Flask serves the React workspace and runs a single background worker. SQLite kee
 - **Matching.** The agent checks sender, thread headers and invoice references. Conflicting references go to manual review. One reply can cover several invoices from the same customer.
 - **Decisions.** A promise pauses follow-up through the promised date. A dispute or payment claim goes straight to review. Only an operator can confirm full settlement. Other replies leave the schedule in place. Explicit opt-outs block further email to that address.
 - **Resuming.** Follow-up continues at the next unsent step after its usual delay. Resuming a completed sequence starts a new cycle. An acknowledgment without a decision stays distinct from complete silence.
-- **Limits.** The parser records installments and checks the first deadline. People verify partial payments, deductions and allocations. The app does not reconcile a bank ledger or read attachments.
+- **Payments.** The ledger stores verified receipts and deductions in paise. Check both fields before confirming. A deduction needs a note. Verified amounts reduce the balance and cover installments in order. An unclear date goes to review. A shared payment needs explicit allocation.
+- **Mail.** The worker remembers the last processed IMAP UID and detects mailbox resets. An unfamiliar sender on a known thread needs independent verification. Document requests, referrals and address changes appear in the queue. Review the request separately and update `RECIPIENTS` only after verifying a new destination.
+- **Limits.** The app does not reconcile bank statements, verify attachments or send requested documents. Explicit opt-outs remain blocked.
 
-Local rules handle the supplied examples. In live mode, setting `OPENAI_API_KEY` enables an optional classifier for intent and dates. This sends reply text to OpenAI. Leave it blank for local processing. If the request fails, the worker uses the local rules.
+Local rules handle the supplied examples. In either SMTP mode, setting `OPENAI_API_KEY` enables one classification request per matched reply. This shares reply text, linked invoice numbers, statuses, balances and commitments with OpenAI. Leave the key blank for local processing. The worker validates model output and falls back to local rules if the response is invalid or unavailable.
 
 ## Tests
 
@@ -79,6 +90,6 @@ cd backend
 python -m pytest -q
 ```
 
-The suite exercises all 41 supplied replies, timing, thread matching, duplicate delivery, recovery and operator actions. Tests use temporary databases and do not contact external services.
+The suite exercises all 41 supplied replies, 50 additional language cases, timing, thread matching, duplicate delivery, recovery and operator actions. Tests use temporary databases and do not contact external services.
 
-For the optional browser test, build the frontend, install `playwright` in the Python environment and run `playwright install chromium`. Run pytest again to include the review and history workflow.
+For the optional browser tests, build the frontend, install `playwright` in the Python environment and run `playwright install chromium`. Run pytest again to include the review, payment and history workflows.

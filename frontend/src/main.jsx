@@ -25,7 +25,8 @@ const paths = ["attention", "invoices", "activity"];
 const sortOptions = { latest: "Newest first", oldest: "Oldest first", amount: "Highest amount" };
 const success = {
   confirm: "Payment confirmed",
-  reject: "Follow-up resumed",
+  reject: "Payment claim rejected",
+  record: "Payment recorded",
   start: "Follow-up started",
   close: "Invoice closed",
   reply: "Reply recorded",
@@ -35,10 +36,13 @@ const success = {
   seed: "Sample activity restored",
   reset: "Demo reset",
 };
-const includes = (q, ...fields) => fields.join(" ").toLowerCase().includes(q.trim().toLowerCase());
+const includes = (query, ...fields) =>
+  fields.join(" ").toLowerCase().includes(query.trim().toLowerCase());
 
 function Unmatched({ item, invoices, act }) {
-  const [no, set] = useState("");
+  const forwarded = item.issue === "Unverified sender";
+  const [no, setInvoice] = useState(forwarded ? item.links : "");
+  const [verified, setVerified] = useState(false);
   return (
     <div className="issue">
       <strong>
@@ -47,20 +51,38 @@ function Unmatched({ item, invoices, act }) {
       <p>{item.subject}</p>
       <p>{item.body}</p>
       <div className="actions">
-        <select value={no} onChange={(e) => set(e.target.value)} aria-label="Invoice reference">
-          <option value="">Select invoice</option>
-          {invoices
-            .filter((r) => r.recipient === item.sender && r.cycle)
-            .map((r) => (
-              <option key={id(r)}>{id(r)}</option>
-            ))}
-        </select>
+        {forwarded ? (
+          <label>
+            <input
+              type="checkbox"
+              checked={verified}
+              onChange={(e) => setVerified(e.target.checked)}
+            />{" "}
+            I verified this sender for {no} through a trusted contact
+          </label>
+        ) : (
+          <select
+            value={no}
+            onChange={(e) => setInvoice(e.target.value)}
+            aria-label="Invoice reference"
+          >
+            <option value="">Select invoice</option>
+            {invoices
+              .filter((r) => r.recipient === item.sender && r.cycle)
+              .map((r) => (
+                <option key={id(r)}>{id(r)}</option>
+              ))}
+          </select>
+        )}
         <button
-          disabled={!no}
+          disabled={!no || !item.body || (forwarded && !verified)}
           className="btn"
-          onClick={() => act("link", { mid: item.message_id, invoice: no })}
+          onClick={() => act("link", { mid: item.message_id, invoice: no, verified })}
         >
           Link reply
+        </button>
+        <button className="btn" onClick={() => act("dismiss", { mid: item.message_id })}>
+          Dismiss
         </button>
       </div>
     </div>
@@ -69,16 +91,16 @@ function Unmatched({ item, invoices, act }) {
 function App() {
   const [data, setData] = useState(null),
     [busy, setBusy] = useState(false),
-    [failure, fail] = useState(""),
-    [toast, flash] = useState("");
-  const [page, tab] = useState(0),
-    [q, search] = useState(""),
-    [status, filter] = useState("all"),
-    [order, sort] = useState("latest"),
-    [selected, pick] = useState(""),
-    [menu, toggle] = useState(false),
-    [focus, open] = useState(""),
-    [scope, limit] = useState("");
+    [failure, setFailure] = useState(""),
+    [toast, setToast] = useState("");
+  const [page, setPage] = useState(0),
+    [query, setQuery] = useState(""),
+    [status, setStatus] = useState("all"),
+    [order, setOrder] = useState("latest"),
+    [selected, setSelected] = useState(""),
+    [menu, setMenu] = useState(false),
+    [focus, setFocus] = useState(""),
+    [scope, setScope] = useState("");
   const serial = useRef(0),
     timer = useRef();
   async function refresh() {
@@ -89,38 +111,42 @@ function App() {
       const w = await resp.json();
       if (n === serial.current) {
         setData(w);
-        fail("");
+        setFailure("");
       }
     } catch {
-      fail("Workspace unavailable. Retrying…");
+      setFailure("Workspace unavailable. Retrying…");
     }
   }
   function go(i, invoice = "") {
-    tab(i);
-    search("");
-    filter("all");
-    limit(invoice);
-    toggle(false);
-    open("");
-    pick("");
+    setPage(i);
+    setQuery("");
+    setStatus("all");
+    setScope(invoice);
+    setMenu(false);
+    setFocus("");
+    setSelected("");
     window.scrollTo(0, 0);
   }
   useEffect(() => {
-    const route = () => go(Math.max(0, paths.indexOf(location.hash.slice(1))));
+    const route = () =>
+      go(Math.max(0, paths.indexOf(location.hash.slice(1) || location.pathname.split("/")[1])));
     route();
     window.addEventListener("hashchange", route);
+    window.addEventListener("popstate", route);
     refresh();
     const h = setInterval(refresh, 3000);
     return () => {
       clearInterval(h);
       window.removeEventListener("hashchange", route);
+      window.removeEventListener("popstate", route);
     };
   }, []);
   function nav(i, invoice = "") {
-    window.history.replaceState(null, "", "#" + paths[i]);
+    if (location.pathname !== "/" + paths[i] || location.hash)
+      window.history.pushState(null, "", "/" + paths[i]);
     go(i, invoice);
   }
-  async function act(kind, args = {}, warn = fail) {
+  async function act(kind, args = {}, showError = setFailure) {
     if (busy) return false;
     setBusy(true);
     try {
@@ -132,18 +158,18 @@ function App() {
       const result = await resp.json();
       await refresh();
       if (!resp.ok) {
-        warn(result.error);
+        showError(result.error);
         return false;
       }
       if (["reset", "seed"].includes(kind)) nav(kind === "seed" ? 0 : 1);
       if (["confirm", "reject", "close", "resume", "resolve", "skip", "retry"].includes(kind))
-        pick("");
+        setSelected("");
       clearTimeout(timer.current);
-      flash(success[kind] || "Workspace updated");
-      timer.current = setTimeout(() => flash(""), 2800);
+      setToast(success[kind] || "Workspace updated");
+      timer.current = setTimeout(() => setToast(""), 2800);
       return true;
     } catch {
-      warn("Could not save. Check your connection and try again.");
+      showError("Could not save. Check your connection and try again.");
       return false;
     } finally {
       setBusy(false);
@@ -153,6 +179,7 @@ function App() {
   const { invoices, events, issues } = data;
   const customers = Object.fromEntries(invoices.map((r) => [id(r), r.customer]));
   const queue = invoices.filter((r) => r.actions.length);
+  const count = queue.length + issues.length + data.requests.length;
   const list = page === 0 ? queue : invoices;
   const options = {
     all: page ? "All statuses" : "All reasons",
@@ -162,12 +189,12 @@ function App() {
   const rows = list.filter(
     (r) =>
       (status === "all" || r.status === status) &&
-      includes(q, r.customer, id(r), r.contact_name, r.contact_email),
+      includes(query, r.customer, id(r), r.contact_name, r.contact_email),
   );
   if (!page)
     rows.sort((a, b) =>
       order === "amount"
-        ? b.amount_inr - a.amount_inr
+        ? b.remaining_balance - a.remaining_balance
         : order === "latest"
           ? b.changed - a.changed
           : a.changed - b.changed,
@@ -178,15 +205,17 @@ function App() {
   const filtered = events.filter(
     (e) =>
       (!scope || e.invoice === scope) &&
-      includes(q, e.invoice, customers[e.invoice], e.title, e.actor, e.reason, e.body),
+      includes(query, e.invoice, customers[e.invoice], e.title, e.actor, e.reason, e.body),
   );
   const subtitle = [
-    queue.length === 0
-      ? "Your review queue is clear."
-      : queue.length +
-        " invoice" +
-        (queue.length === 1 ? " needs" : "s need") +
-        " your review before follow-up can continue.",
+    count > queue.length
+      ? count + " items need your review."
+      : queue.length === 0
+        ? "Your review queue is clear."
+        : queue.length +
+          " invoice" +
+          (queue.length === 1 ? " needs" : "s need") +
+          " your review before follow-up can continue.",
     invoices.length +
       " invoices across " +
       new Set(invoices.map((r) => r.customer)).size +
@@ -213,13 +242,13 @@ function App() {
                 >
                   <Icon />
                   {t}
-                  {i === 0 && <span className="count">{queue.length}</span>}
+                  {i === 0 && <span className="count">{count}</span>}
                 </button>
               );
             })}
           </nav>
           <Clock {...props} />
-          <button aria-label="Toggle navigation" className="mobile" onClick={() => toggle(!menu)}>
+          <button aria-label="Toggle navigation" className="mobile" onClick={() => setMenu(!menu)}>
             {menu ? <X /> : <Menu />}
           </button>
         </div>
@@ -243,14 +272,14 @@ function App() {
                 <input
                   placeholder={page === 2 ? "Search activity" : "Search invoices"}
                   aria-label="Search"
-                  value={q}
+                  value={query}
                   onChange={(e) => {
-                    search(e.target.value);
-                    pick("");
+                    setQuery(e.target.value);
+                    setSelected("");
                   }}
                 />
-                {q && (
-                  <button aria-label="Clear search" onClick={() => search("")}>
+                {query && (
+                  <button aria-label="Clear search" onClick={() => setQuery("")}>
                     <X />
                   </button>
                 )}
@@ -262,8 +291,8 @@ function App() {
                   value={status}
                   options={options}
                   onChange={(k) => {
-                    filter(k);
-                    pick("");
+                    setStatus(k);
+                    setSelected("");
                   }}
                 />
               )}
@@ -276,7 +305,7 @@ function App() {
               {...props}
               row={detail}
               key={focus}
-              back={() => open("")}
+              back={() => setFocus("")}
               history={() => nav(2, focus)}
             />
           </div>
@@ -286,12 +315,36 @@ function App() {
               issues.map((it) => (
                 <Unmatched key={it.message_id} item={it} invoices={invoices} act={act} />
               ))}
-            {page !== 2 && !rows.length ? (
+            {page === 0 &&
+              data.requests.map((req) => (
+                <section key={req.id} className="panel request">
+                  <div className="spread">
+                    <strong>
+                      {req.kind} · {req.invoice}
+                    </strong>
+                    <button className="link" onClick={() => setFocus(req.invoice)}>
+                      View invoice
+                    </button>
+                  </div>
+                  <p>{req.body}</p>
+                  <div className="spread">
+                    <small>
+                      {req.kind === "Verify contact change"
+                        ? "Verify independently and update the approved mapping in settings (.env)."
+                        : "The playbook continues while this request is open."}
+                    </small>
+                    <button className="btn" onClick={() => act("handled", { requestId: req.id })}>
+                      Mark reviewed
+                    </button>
+                  </div>
+                </section>
+              ))}
+            {page !== 2 && !rows.length && !(page === 0 && count && !queue.length) ? (
               <div className="empty panel">
                 <CheckCircle2 />
-                {status === "all" && !q ? "No invoices need review." : "No matching invoices."}
-                <button className="link" onClick={() => nav(status === "all" && !q ? 1 : page)}>
-                  {status === "all" && !q ? "View all invoices" : "Clear filters"}
+                {status === "all" && !query ? "No invoices need review." : "No matching invoices."}
+                <button className="link" onClick={() => nav(status === "all" && !query ? 1 : page)}>
+                  {status === "all" && !query ? "View all invoices" : "Clear filters"}
                 </button>
               </div>
             ) : null}
@@ -305,7 +358,7 @@ function App() {
                       icon={ArrowDownWideNarrow}
                       value={order}
                       options={sortOptions}
-                      onChange={sort}
+                      onChange={setOrder}
                     />
                   </div>
                   <div className="items">
@@ -315,13 +368,13 @@ function App() {
                         aria-pressed={id(current) === id(r)}
                         key={id(r)}
                         onClick={() => {
-                          pick(id(r));
+                          setSelected(id(r));
                           if (innerWidth < 900) window.scrollTo(0, 0);
                         }}
                       >
                         <div className="spread">
                           <strong>{r.customer}</strong>
-                          <span>{money(r.amount_inr)}</span>
+                          <span>{money(r.remaining_balance)}</span>
                         </div>
                         <div className="sub">
                           <span>{id(r)}</span>
@@ -336,13 +389,13 @@ function App() {
                   {...props}
                   key={id(current)}
                   row={current}
-                  back={() => pick("")}
+                  back={() => setSelected("")}
                   history={() => nav(2, id(current))}
                   nav={{
                     index,
                     length: rows.length,
                     move: (d) => {
-                      pick(id(rows[index + d]));
+                      setSelected(id(rows[index + d]));
                       document
                         .querySelectorAll(".row")
                         [index + d]?.scrollIntoView({ block: "nearest" });
@@ -366,14 +419,19 @@ function App() {
                     key={id(r)}
                     className="tr"
                     onClick={() => {
-                      open(id(r));
+                      setFocus(id(r));
                       window.scrollTo(0, 0);
                     }}
                   >
                     <strong>{r.customer}</strong>
                     <span>{id(r)}</span>
                     <span>{date(r.due_date)}</span>
-                    <strong>{money(r.amount_inr)}</strong>
+                    <strong>
+                      {money(r.amount_inr)}
+                      {r.remaining_balance > 0 && r.remaining_balance < r.amount_inr && (
+                        <small className="balance">{money(r.remaining_balance)} due</small>
+                      )}
+                    </strong>
                     <Badge status={r.status} />
                     <ChevronRight />
                   </button>
@@ -384,16 +442,16 @@ function App() {
               <div className="panel activity">
                 {scope && (
                   <div className="spread">
-                    <button className="link" onClick={() => open(scope)}>
+                    <button className="link" onClick={() => setFocus(scope)}>
                       <ArrowLeft /> {scope}
                     </button>
-                    <button className="btn" onClick={() => limit("")}>
+                    <button className="btn" onClick={() => setScope("")}>
                       Show all <X />
                     </button>
                   </div>
                 )}
                 {filtered.length ? (
-                  <Timeline full events={filtered} onInvoice={open} customers={customers} />
+                  <Timeline full events={filtered} onInvoice={setFocus} customers={customers} />
                 ) : (
                   <div className="empty">No activity to show.</div>
                 )}
